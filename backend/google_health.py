@@ -19,6 +19,9 @@ GOOGLE_HEALTH_SCOPES = (
     "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
     "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
 )
+GOOGLE_HEALTH_NUTRITION_WRITE_SCOPE = (
+    "https://www.googleapis.com/auth/googlehealth.nutrition.writeonly"
+)
 GOOGLE_AUTHORIZATION_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_HEALTH_CALLBACK_URL = (
@@ -88,6 +91,22 @@ def require_google_health_config() -> tuple[str, str, TokenCipher]:
     return client_id, client_secret, TokenCipher(key)
 
 
+def nutrition_export_enabled() -> bool:
+    """Server-side meal export to Google Health is opt-in per host."""
+    return os.environ.get("GAINLOG_GOOGLE_HEALTH_NUTRITION_EXPORT", "").strip() == "1"
+
+
+def google_health_scopes() -> tuple[str, ...]:
+    """Scopes to request at consent time.
+
+    The nutrition write scope is only requested when meal export is enabled,
+    so hosts that only read from Google Health keep a read-only grant.
+    """
+    if nutrition_export_enabled():
+        return (*GOOGLE_HEALTH_SCOPES, GOOGLE_HEALTH_NUTRITION_WRITE_SCOPE)
+    return GOOGLE_HEALTH_SCOPES
+
+
 def new_pkce_verifier() -> str:
     return secrets.token_urlsafe(64)
 
@@ -111,7 +130,7 @@ def build_authorization_url(
             "client_id": client_id,
             "redirect_uri": GOOGLE_HEALTH_CALLBACK_URL,
             "response_type": "code",
-            "scope": " ".join(GOOGLE_HEALTH_SCOPES),
+            "scope": " ".join(google_health_scopes()),
             "state": state,
             "code_challenge": pkce_challenge(verifier),
             "code_challenge_method": "S256",
