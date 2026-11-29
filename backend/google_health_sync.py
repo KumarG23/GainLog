@@ -7,13 +7,18 @@ from sqlmodel import Session
 
 try:
     from .google_health import GoogleHealthDataError, sync_google_health
+    from .google_health_nutrition import run_export_quietly
     from .main import engine
 except ImportError:
     from google_health import GoogleHealthDataError, sync_google_health
+    from google_health_nutrition import run_export_quietly
     from main import engine
 
 
 def main() -> int:
+    # Hourly safety net for meal export: retries anything the on-save push
+    # could not deliver. Independent of the read reconciliation below.
+    run_export_quietly(engine)
     try:
         with Session(engine) as db:
             result = sync_google_health(db)

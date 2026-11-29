@@ -12,7 +12,7 @@ from typing import Any, List, Literal, Optional, cast
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field as PydanticField, ValidationError, field_validator, model_validator
 from pydantic.alias_generators import to_camel
@@ -59,6 +59,11 @@ try:
     from .coach import get_coach_provider
 except ImportError:
     from coach import get_coach_provider
+
+try:
+    from . import google_health_nutrition
+except ImportError:
+    import google_health_nutrition  # type: ignore[no-redef]
 
 try:
     from .database import create_database_engine, dialect_insert
@@ -275,6 +280,28 @@ class GoogleHealthConnectionDB(SQLModel, table=True):
     last_sync_count: int = 0
     last_sync_start: Optional[str] = None
     last_sync_end: Optional[str] = None
+
+
+class GoogleHealthNutritionExportDB(SQLModel, table=True):
+    """Maps a GainLog meal to the Google Health data point created for it."""
+    __tablename__ = "google_health_nutrition_export"
+    entry_id: str = Field(primary_key=True)
+    data_point_name: str
+    exported_cursor: int
+    exported_at: str
+
+
+class GoogleHealthNutritionExportStateDB(SQLModel, table=True):
+    """Progress of the server-side meal export through nutrition_sync_event."""
+    __tablename__ = "google_health_nutrition_export_state"
+    id: str = Field(default="primary", primary_key=True)
+    cursor: int = 0
+    # Meals Google Health refused outright; they are not retried.
+    skipped_meals: int = 0
+    lease_until: Optional[str] = None
+    last_success_at: Optional[str] = None
+    last_attempt_at: Optional[str] = None
+    last_error: Optional[str] = None
 
 
 class GoogleHealthDailySnapshotDB(SQLModel, table=True):
@@ -1126,6 +1153,16 @@ def _queue_nutrition_sync_event(
     )
 
 
+def _schedule_google_health_nutrition_export(background_tasks: BackgroundTasks) -> None:
+    """Send meal changes to Google Health after the response, when enabled.
+
+    Background tasks run once the request has finished, so the meal change is
+    already committed. Failures are retried by the hourly Google Health timer.
+    """
+    if google_health_nutrition.nutrition_export_enabled():
+        background_tasks.add_task(google_health_nutrition.run_export_quietly, engine)
+
+
 GOAL_KINDS = {"weight", "calories", "protein", "fiber", "workout_frequency"}
 
 
@@ -1898,6 +1935,21 @@ def google_health_oauth_callback(
 @app.get("/integrations/google-health/status", response_model=GoogleHealthStatusOut, response_model_by_alias=True)
 def google_health_status(db: Session = Depends(get_db)):
     return _google_health_status(db)
+
+
+@app.get("/integrations/google-health/nutrition-export/status")
+def google_health_nutrition_export_status(db: Session = Depends(get_db)):
+    status = google_health_nutrition.export_status(db)
+    return {
+        "enabled": status["enabled"],
+        "started": status["started"],
+        "pendingEvents": status["pending_events"],
+        "exportedMeals": status["exported_meals"],
+        "skippedMeals": status["skipped_meals"],
+        "lastSuccessAt": status["last_success_at"],
+        "lastAttemptAt": status["last_attempt_at"],
+        "lastError": status["last_error"],
+    }
 
 
 @app.post("/integrations/google-health/sync", response_model=GoogleHealthSyncOut, response_model_by_alias=True)
@@ -3065,7 +3117,11 @@ def _next_nutrition_position(db: Session) -> int:
 
 
 @app.post("/nutrition/", response_model=NutritionEntryOut, response_model_by_alias=True, status_code=201)
-def create_nutrition(payload: NutritionEntryIn, db: Session = Depends(get_db)):
+def create_nutrition(
+    payload: NutritionEntryIn,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     entry_id = payload.id or str(uuid.uuid4())
     next_position = _next_nutrition_position(db)
     row = NutritionEntryDB(
@@ -3085,6 +3141,7 @@ def create_nutrition(payload: NutritionEntryIn, db: Session = Depends(get_db)):
     db.add(row)
     _queue_nutrition_sync_event(db, "upsert", entry_id, row)
     db.commit()
+    _schedule_google_health_nutrition_export(background_tasks)
     row = db.get(NutritionEntryDB, entry_id)
     return _nutrition_to_out(row)
 
@@ -3187,6 +3244,7 @@ def get_nutrition(entry_id: str, db: Session = Depends(get_db)):
 def update_nutrition(
     entry_id: str,
     payload: NutritionEntryPatch,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     row = db.get(NutritionEntryDB, entry_id)
@@ -3201,19 +3259,25 @@ def update_nutrition(
     db.add(row)
     if changes.keys() - {"tags"}:
         _queue_nutrition_sync_event(db, "upsert", entry_id, row)
+        _schedule_google_health_nutrition_export(background_tasks)
     db.commit()
     db.refresh(row)
     return _nutrition_to_out(row)
 
 
 @app.delete("/nutrition/{entry_id}", status_code=204)
-def delete_nutrition(entry_id: str, db: Session = Depends(get_db)):
+def delete_nutrition(
+    entry_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     row = db.get(NutritionEntryDB, entry_id)
     if not row:
         raise HTTPException(status_code=404, detail="Nutrition entry not found")
     db.delete(row)
     _queue_nutrition_sync_event(db, "delete", entry_id)
     db.commit()
+    _schedule_google_health_nutrition_export(background_tasks)
 
 
 @app.get("/health-v2/today")
