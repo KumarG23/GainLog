@@ -2,6 +2,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_URL } from '../constants/api';
 import { localDateKey } from './date';
 import {
+  SERVER_MEAL_EXPORT_REPAIR_MESSAGE,
+  SERVER_MEAL_EXPORT_STATUS_PATH,
+  fetchServerMealExportActive,
   reconcileFullNutritionRepair,
   reconcileIncrementalNutrition,
   type NutritionSyncBootstrap,
@@ -38,6 +41,16 @@ async function fetchPage(cursor: number): Promise<NutritionSyncFeed> {
   );
 }
 
+function serverMealExportActive(): Promise<boolean> {
+  return fetchServerMealExportActive(() => fetch(`${API_URL}${SERVER_MEAL_EXPORT_STATUS_PATH}`));
+}
+
+// Returned when the server is exporting meals itself: nothing is written to
+// Health Connect and the phone's cursor is left where it was.
+function skippedForServerExport(currentCursor: number | null): NutritionAutoSyncResult {
+  return { bootstrapped: false, written: 0, deleted: 0, cursor: currentCursor ?? 0 };
+}
+
 function parseCursor(value: string | null): number | null {
   if (value == null) return null;
   const cursor = Number(value);
@@ -60,10 +73,11 @@ const runSerialized = createSerialTaskRunner(
 );
 
 async function runIncremental(): Promise<NutritionAutoSyncResult> {
+  const currentCursor = parseCursor(await AsyncStorage.getItem(CURSOR_KEY));
+  if (await serverMealExportActive()) return skippedForServerExport(currentCursor);
   if (!await hasNutritionWriteAccess()) {
     throw new Error('GainLog needs Health Connect nutrition write permission.');
   }
-  const currentCursor = parseCursor(await AsyncStorage.getItem(CURSOR_KEY));
   return reconcileIncrementalNutrition({
     currentCursor,
     today: localDateKey(),
@@ -80,12 +94,18 @@ export async function syncIncrementalNutritionToHealthConnect(): Promise<Nutriti
 }
 
 export async function exportNutritionChangesToHealthConnect(): Promise<NutritionAutoSyncResult> {
+  // Checked before asking for permission so a save never opens the Health
+  // Connect permission screen for an export that will not happen.
+  if (await serverMealExportActive()) {
+    return skippedForServerExport(parseCursor(await AsyncStorage.getItem(CURSOR_KEY)));
+  }
   await requestNutritionWriteAccess();
   return syncIncrementalNutritionToHealthConnect();
 }
 
 export async function repairAllNutritionToHealthConnect(): Promise<number> {
   return runSerialized(async () => {
+    if (await serverMealExportActive()) throw new Error(SERVER_MEAL_EXPORT_REPAIR_MESSAGE);
     await requestNutritionWriteAccess();
     const currentCursor = parseCursor(await AsyncStorage.getItem(CURSOR_KEY));
     const result = await reconcileFullNutritionRepair({

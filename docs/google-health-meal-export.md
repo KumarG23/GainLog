@@ -48,12 +48,15 @@ same progress over the API.
 
 ## Known limits
 
-- **Double entries.** While the phone still exports meals to Health Connect,
-  every new meal reaches Google Health twice. The app does not yet switch its
-  Health Connect meal export off by itself; that is the follow-up change.
-  Removing GainLog's nutrition write permission in Health Connect stops the
-  doubles in the meantime, but a meal saved in the app then asks for the
-  permission again and shows an export error banner.
+- **Double entries.** The app checks the export status before every Health
+  Connect meal write and skips the write once server export is started, so a
+  meal is not sent twice. This needs an app build that includes that check;
+  an older build keeps writing to Health Connect and doubles new meals.
+- **Switch-over order.** Install the new app build, open GainLog once so the
+  phone flushes anything still pending to Health Connect, then run `start`.
+  A meal the phone had not yet synced when `start` runs is sent by neither path.
+- The Health Connect "Repair all nutrition" button is turned off while server
+  export is active.
 - No client-supplied id: if the server crashes between Google accepting a log
   and the mapping being saved, that one meal is sent twice.
 - Meals saved with a bare date use the same slot times as the phone

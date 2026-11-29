@@ -179,6 +179,45 @@ export async function reconcileFullNutritionRepair(
   };
 }
 
+export const SERVER_MEAL_EXPORT_STATUS_PATH = '/integrations/google-health/nutrition-export/status';
+
+/**
+ * True when the GainLog server is sending meals straight to Google Health.
+ * The phone must then stop writing meals to Health Connect, or Google Health
+ * would receive every meal twice.
+ */
+export function isServerMealExportActive(status: unknown): boolean {
+  if (!status || typeof status !== 'object') return false;
+  const value = status as { enabled?: unknown; started?: unknown };
+  return value.enabled === true && value.started === true;
+}
+
+export interface ServerMealExportResponse {
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+}
+
+/**
+ * Asks the server on every sync rather than caching: the answer must flip the
+ * moment server export is started. A server without the endpoint (404) simply
+ * does not export meals. Any other failure throws, so the sync lane reports it
+ * and nothing is written on a guess.
+ */
+export async function fetchServerMealExportActive(
+  fetchStatus: () => Promise<ServerMealExportResponse>,
+): Promise<boolean> {
+  const response = await fetchStatus();
+  if (response.status === 404) return false;
+  if (!response.ok) {
+    throw new Error(`Meal export status check failed: ${response.status}`);
+  }
+  return isServerMealExportActive(await response.json());
+}
+
+export const SERVER_MEAL_EXPORT_REPAIR_MESSAGE =
+  'Meals now go to Google Health from the GainLog server, so the Health Connect repair is turned off.';
+
 const MEAL_TYPES: Record<string, number> = {
   breakfast: 1,
   lunch: 2,
