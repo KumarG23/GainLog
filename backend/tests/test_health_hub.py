@@ -177,10 +177,33 @@ def test_weekly_projection_matches_completed_day_scorecard_semantics(client, mon
         db.commit()
         rows = hub.project(db)
     week = rows['Weekly'][0]
-    assert week[10] == 100  # Neither an unconfirmed day nor today's partial day enters the average.
+    assert week[10] == 150  # Every completed logged day counts; today's partial day does not.
     assert week[16] == 1
     assert week[19] == 25  # One taken / four scheduled doses, not an average of daily percentages.
     assert next(row for row in rows['Daily'] if row[0] == '2026-11-11')[7] == 1.2
+
+
+def test_weekly_nutrition_averages_logged_days_without_confirmations(client, monkeypatch):
+    import backend.health_hub as hub
+    from backend.main import engine, NutritionEntryDB
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 12, 12, tzinfo=hub.EASTERN)
+
+    monkeypatch.setattr(hub, 'datetime', Clock)
+    with Session(engine) as db:
+        for day, protein, fiber in [('2026-11-09', 150, 30), ('2026-11-10', 170, 40), ('2026-11-12', 900, 90)]:
+            db.add(NutritionEntryDB(id=day, date=day, meal='dinner', name='synthetic', calories=2000,
+                                    protein_g=protein, fiber_g=fiber))
+        db.commit()
+        rows = hub.project(db)
+    week = rows['Weekly'][0]
+    assert week[10] == 160  # Logged completed days only; today's partial day is excluded.
+    assert week[11] == 35
+    assert week[12] == 2000
+    assert week[13] == ""  # Days logged still counts only confirmed days.
 
 
 
