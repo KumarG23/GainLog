@@ -190,8 +190,11 @@ def project(db: Session) -> dict[str, list[list]]:
               if local_date(w.date) <= today]
         def field(index):
             return avg([r[index] for r in populated])
+        # Owner decision (2026-11-29): average every completed day with food logged.
+        # Confirming a full day is optional and is still counted in "Days logged".
+        nutrition_days = [r for r in populated if r[16] != ""]
         def nutrition_field(index):
-            return avg([r[index] for r in populated if r[24] == 'Y'])
+            return avg([r[index] for r in nutrition_days])
         scheduled = [(s, d) for s in supplements for d in completed_keys
                      if s.starts_on <= d <= (s.ends_on or '9999-12-31')]
         adherence = round(100 * sum(taken.get((s.id, d), False) for s, d in scheduled) / len(scheduled), 1) if scheduled else ""
