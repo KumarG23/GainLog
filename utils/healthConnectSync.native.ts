@@ -34,6 +34,7 @@ import {
   prepareHealthConnectWeightReconciliation,
   runHealthConnectChangeSync,
   runHealthConnectRepairFallback,
+  serializeHealthConnectSyncState,
   stampHealthConnectRecordType,
   type HealthConnectChangePage,
   type HealthConnectChangeRecord,
@@ -129,7 +130,7 @@ async function savePersistedHealthConnectState(state: HealthConnectSyncState): P
     throw new Error('Health Connect private storage is unavailable.');
   }
 
-  await FileSystem.writeAsStringAsync(stateTemporaryFileUri, JSON.stringify(state));
+  await FileSystem.writeAsStringAsync(stateTemporaryFileUri, serializeHealthConnectSyncState(state));
   await FileSystem.deleteAsync(stateBackupFileUri, { idempotent: true });
   const current = await FileSystem.getInfoAsync(stateFileUri);
   if (current.exists) {

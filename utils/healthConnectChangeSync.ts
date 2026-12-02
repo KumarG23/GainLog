@@ -3,17 +3,14 @@ export interface HealthConnectRecordIndexEntry {
   dates: string[];
 }
 
-export interface HealthConnectSyncState {
-  version: 1;
-  changesToken: string;
-  records: Record<string, HealthConnectRecordIndexEntry>;
-}
-
-export interface HealthConnectStateShardMetadata {
-  version: 2;
-  changesToken: string;
-  shardCount: number;
-}
+/**
+ * Hermes caps a single object at 196,607 properties ("Property storage exceeds
+ * 196607 properties"), and the Health Connect record index grows by roughly a
+ * thousand interval records a day. The index is therefore never held in one
+ * keyed object: record IDs are spread across bounded Map shards, cloned
+ * copy-on-write per page, and persisted as arrays rather than object keys.
+ */
+export const HEALTH_CONNECT_INDEX_SHARD_COUNT = 64;
 
 function healthConnectStateShardIndex(recordId: string, shardCount: number): number {
   let hash = 0x811c9dc5;
@@ -24,60 +21,102 @@ function healthConnectStateShardIndex(recordId: string, shardCount: number): num
   return (hash >>> 0) % shardCount;
 }
 
-export function shardHealthConnectSyncState(
-  state: HealthConnectSyncState,
-  shardCount: number,
-): { metadata: HealthConnectStateShardMetadata; shards: string[] } {
-  if (!Number.isSafeInteger(shardCount) || shardCount < 1 || shardCount > 1_024) {
-    throw new Error('Health Connect state shard count is invalid.');
+export class HealthConnectRecordIndex {
+  shards: Map<string, HealthConnectRecordIndexEntry>[];
+  owned: boolean[];
+
+  constructor(
+    shards?: Map<string, HealthConnectRecordIndexEntry>[],
+  ) {
+    this.shards = shards ?? Array.from(
+      { length: HEALTH_CONNECT_INDEX_SHARD_COUNT },
+      () => new Map<string, HealthConnectRecordIndexEntry>(),
+    );
+    this.owned = this.shards.map(() => shards === undefined);
   }
-  const shards = Array.from(
-    { length: shardCount },
-    () => ({} as Record<string, HealthConnectRecordIndexEntry>),
-  );
-  for (const [recordId, entry] of Object.entries(state.records)) {
-    shards[healthConnectStateShardIndex(recordId, shardCount)][recordId] = entry;
+
+  static fromEntries(
+    entries: Iterable<readonly [string, HealthConnectRecordIndexEntry]>,
+  ): HealthConnectRecordIndex {
+    const index = new HealthConnectRecordIndex();
+    for (const [recordId, entry] of entries) index.set(recordId, entry);
+    return index;
   }
-  return {
-    metadata: { version: 2, changesToken: state.changesToken, shardCount },
-    shards: shards.map(shard => JSON.stringify(shard)),
-  };
+
+  get size(): number {
+    let size = 0;
+    for (const shard of this.shards) size += shard.size;
+    return size;
+  }
+
+  get(recordId: string): HealthConnectRecordIndexEntry | undefined {
+    return this.shardFor(recordId).get(recordId);
+  }
+
+  has(recordId: string): boolean {
+    return this.shardFor(recordId).has(recordId);
+  }
+
+  set(recordId: string, entry: HealthConnectRecordIndexEntry): void {
+    this.writableShardFor(recordId).set(recordId, entry);
+  }
+
+  delete(recordId: string): boolean {
+    if (!this.has(recordId)) return false;
+    return this.writableShardFor(recordId).delete(recordId);
+  }
+
+  *entries(): IterableIterator<[string, HealthConnectRecordIndexEntry]> {
+    for (const shard of this.shards) yield* shard.entries();
+  }
+
+  /** Cheap snapshot; shards are copied only when the clone first writes them. */
+  clone(): HealthConnectRecordIndex {
+    this.owned = this.owned.map(() => false);
+    return new HealthConnectRecordIndex([...this.shards]);
+  }
+
+  private shardPosition(recordId: string): number {
+    return healthConnectStateShardIndex(recordId, this.shards.length);
+  }
+
+  private shardFor(recordId: string): Map<string, HealthConnectRecordIndexEntry> {
+    return this.shards[this.shardPosition(recordId)];
+  }
+
+  private writableShardFor(recordId: string): Map<string, HealthConnectRecordIndexEntry> {
+    const position = this.shardPosition(recordId);
+    if (!this.owned[position]) {
+      this.shards[position] = new Map(this.shards[position]);
+      this.owned[position] = true;
+    }
+    return this.shards[position];
+  }
 }
 
-export function combineHealthConnectStateShards(
-  metadata: HealthConnectStateShardMetadata,
-  shards: string[],
-): HealthConnectSyncState | null {
-  if (
-    metadata?.version !== 2
-    || typeof metadata.changesToken !== 'string'
-    || metadata.changesToken.length === 0
-    || !Number.isSafeInteger(metadata.shardCount)
-    || metadata.shardCount < 1
-    || metadata.shardCount > 1_024
-    || shards.length !== metadata.shardCount
-  ) return null;
+export interface HealthConnectSyncState {
+  changesToken: string;
+  records: HealthConnectRecordIndex;
+}
 
-  try {
-    const records: Record<string, HealthConnectRecordIndexEntry> = {};
-    for (const rawShard of shards) {
-      const shard = JSON.parse(rawShard) as unknown;
-      if (!shard || typeof shard !== 'object' || Array.isArray(shard)) return null;
-      for (const [recordId, entry] of Object.entries(
-        shard as Record<string, HealthConnectRecordIndexEntry>,
-      )) {
-        if (records[recordId]) return null;
-        records[recordId] = entry;
-      }
-    }
-    return parseHealthConnectSyncState(JSON.stringify({
-      version: 1,
-      changesToken: metadata.changesToken,
-      records,
-    }));
-  } catch {
-    return null;
-  }
+/** Version 1 files stored records as one keyed object (legacy, read-only). */
+const LEGACY_STATE_FILE_VERSION = 1;
+/** Version 3 files store records as bounded arrays of [id, type, dates]. */
+export const HEALTH_CONNECT_STATE_FILE_VERSION = 3;
+
+type SerializedIndexEntry = [string, string, string[]];
+
+export function serializeHealthConnectSyncState(state: HealthConnectSyncState): string {
+  // Built shard by shard so neither the serializer nor the parser ever sees a
+  // single object or array holding the whole index.
+  const shards = state.records.shards.map(shard => {
+    const rows: SerializedIndexEntry[] = [];
+    for (const [recordId, entry] of shard) rows.push([recordId, entry.recordType, entry.dates]);
+    return JSON.stringify(rows);
+  });
+  return `{"version":${HEALTH_CONNECT_STATE_FILE_VERSION},"changesToken":${
+    JSON.stringify(state.changesToken)
+  },"shards":[${shards.join(',')}]}`;
 }
 
 export interface HealthConnectChangeRecord {
@@ -129,6 +168,34 @@ function isCalendarDate(value: unknown): value is string {
     && parsed.getUTCDate() === day;
 }
 
+function validIndexEntry(
+  recordType: unknown,
+  dates: unknown,
+): HealthConnectRecordIndexEntry | null {
+  if (
+    typeof recordType !== 'string'
+    || recordType.length === 0
+    || !Array.isArray(dates)
+    || dates.length === 0
+    || !dates.every(isCalendarDate)
+  ) {
+    return null;
+  }
+  return { recordType, dates: [...dates] as string[] };
+}
+
+function addParsedEntry(
+  records: HealthConnectRecordIndex,
+  recordId: unknown,
+  entry: HealthConnectRecordIndexEntry | null,
+): boolean {
+  if (typeof recordId !== 'string' || !recordId || !entry || records.has(recordId)) {
+    return false;
+  }
+  records.set(recordId, entry);
+  return true;
+}
+
 export function parseHealthConnectSyncState(
   raw: string | null,
 ): HealthConnectSyncState | null {
@@ -137,44 +204,40 @@ export function parseHealthConnectSyncState(
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const candidate = parsed as Record<string, unknown>;
-    if (
-      candidate.version !== 1
-      || typeof candidate.changesToken !== 'string'
-      || candidate.changesToken.length === 0
-      || !candidate.records
-      || typeof candidate.records !== 'object'
-      || Array.isArray(candidate.records)
-    ) {
+    if (typeof candidate.changesToken !== 'string' || candidate.changesToken.length === 0) {
+      return null;
+    }
+    const records = new HealthConnectRecordIndex();
+
+    if (candidate.version === HEALTH_CONNECT_STATE_FILE_VERSION) {
+      if (!Array.isArray(candidate.shards)) return null;
+      for (const shard of candidate.shards as unknown[]) {
+        if (!Array.isArray(shard)) return null;
+        for (const row of shard as unknown[]) {
+          if (!Array.isArray(row) || row.length !== 3) return null;
+          if (!addParsedEntry(records, row[0], validIndexEntry(row[1], row[2]))) return null;
+        }
+      }
+    } else if (candidate.version === LEGACY_STATE_FILE_VERSION) {
+      // Legacy keyed object: JSON.parse already materialized it (it can only
+      // exist below the Hermes cap). Stream its keys into shards without
+      // building a second keyed copy.
+      const legacy = candidate.records;
+      if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return null;
+      for (const recordId in legacy as Record<string, unknown>) {
+        if (!Object.prototype.hasOwnProperty.call(legacy, recordId)) continue;
+        const rawEntry = (legacy as Record<string, unknown>)[recordId];
+        if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return null;
+        const entry = rawEntry as Record<string, unknown>;
+        if (!addParsedEntry(records, recordId, validIndexEntry(entry.recordType, entry.dates))) {
+          return null;
+        }
+      }
+    } else {
       return null;
     }
 
-    const records: Record<string, HealthConnectRecordIndexEntry> = {};
-    for (const [recordId, rawEntry] of Object.entries(
-      candidate.records as Record<string, unknown>,
-    )) {
-      if (!recordId || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        return null;
-      }
-      const entry = rawEntry as Record<string, unknown>;
-      if (
-        typeof entry.recordType !== 'string'
-        || entry.recordType.length === 0
-        || !Array.isArray(entry.dates)
-        || entry.dates.length === 0
-        || !entry.dates.every(isCalendarDate)
-      ) {
-        return null;
-      }
-      records[recordId] = {
-        recordType: entry.recordType,
-        dates: [...entry.dates] as string[],
-      };
-    }
-    return {
-      version: 1,
-      changesToken: candidate.changesToken,
-      records,
-    };
+    return { changesToken: candidate.changesToken, records };
   } catch {
     return null;
   }
@@ -225,22 +288,22 @@ function affectedDates(record: HealthConnectChangeRecord): string[] {
 
 export function indexHealthConnectRecords(
   records: HealthConnectChangeRecord[],
-): Record<string, HealthConnectRecordIndexEntry> {
-  const index: Record<string, HealthConnectRecordIndexEntry> = {};
+): HealthConnectRecordIndex {
+  const index = new HealthConnectRecordIndex();
   for (const record of records) {
     const recordId = record.metadata?.id;
     if (!recordId) throw new Error('Health Connect record is missing its record ID.');
-    const existing = index[recordId];
+    const existing = index.get(recordId);
     if (existing && existing.recordType !== record.recordType) {
       throw new Error('Health Connect record ID changed record type.');
     }
-    index[recordId] = {
+    index.set(recordId, {
       recordType: record.recordType,
       dates: [...new Set([
         ...(existing?.dates ?? []),
         ...affectedDates(record),
       ])].sort(),
-    };
+    });
   }
   return index;
 }
@@ -253,12 +316,12 @@ export function stampHealthConnectRecordType<
 
 export function indexHealthConnectWeightRecords(
   records: Omit<HealthConnectChangeRecord, 'recordType'>[],
-): Record<string, HealthConnectRecordIndexEntry> {
+): HealthConnectRecordIndex {
   return indexHealthConnectRecords(stampHealthConnectRecordType('Weight', records));
 }
 
 export function buildHealthConnectWeightReconcilePayload(
-  records: Record<string, HealthConnectRecordIndexEntry>,
+  records: HealthConnectRecordIndex,
   startTime: string,
   endTime: string,
   observedRecordCount: number,
@@ -267,7 +330,7 @@ export function buildHealthConnectWeightReconcilePayload(
     startTime,
     endTime,
     observedRecordCount,
-    sourceRecordIds: Object.entries(records)
+    sourceRecordIds: [...records.entries()]
       .filter(([, entry]) => entry.recordType === 'Weight')
       .map(([recordId]) => `health-connect:weight:${recordId}`)
       .sort(),
@@ -307,12 +370,9 @@ export function planHealthConnectChangePage(
     };
   }
 
-  const records = Object.fromEntries(
-    Object.entries(state.records).map(([recordId, entry]) => [
-      recordId,
-      { recordType: entry.recordType, dates: [...entry.dates] },
-    ]),
-  );
+  // Entries are replaced, never mutated, so a copy-on-write clone keeps the
+  // caller's state intact if this page later fails to reconcile.
+  const records = state.records.clone();
   const changedDates = new Set<string>();
   const deletedWeightRecordIds = new Set<string>();
   let requiresRepair = false;
@@ -322,17 +382,17 @@ export function planHealthConnectChangePage(
     if (!recordId) {
       throw new Error('Health Connect upsertion is missing its record ID.');
     }
-    for (const day of records[recordId]?.dates ?? []) changedDates.add(day);
+    for (const day of records.get(recordId)?.dates ?? []) changedDates.add(day);
     const dates = affectedDates(change.record);
     for (const day of dates) changedDates.add(day);
-    records[recordId] = {
+    records.set(recordId, {
       recordType: change.record.recordType,
       dates,
-    };
+    });
   }
 
   for (const change of page.deletionChanges) {
-    const existing = records[change.recordId];
+    const existing = records.get(change.recordId);
     if (!existing) {
       if (!allowUnknownTombstones) requiresRepair = true;
       continue;
@@ -341,7 +401,7 @@ export function planHealthConnectChangePage(
     if (existing.recordType === 'Weight') {
       deletedWeightRecordIds.add(change.recordId);
     }
-    delete records[change.recordId];
+    records.delete(change.recordId);
   }
 
   return {
@@ -349,7 +409,6 @@ export function planHealthConnectChangePage(
     deletedWeightRecordIds: [...deletedWeightRecordIds].sort(),
     requiresRepair,
     nextState: {
-      version: 1,
       changesToken: page.nextChangesToken,
       records,
     },
@@ -465,7 +524,7 @@ export async function reconcileHealthConnectChangePages(
 interface BootstrapHealthConnectChangeSyncDependencies {
   fetchInitialPage: () => Promise<HealthConnectChangePage>;
   fetchPage: (changesToken: string) => Promise<HealthConnectChangePage>;
-  reconcileBaseline: () => Promise<Record<string, HealthConnectRecordIndexEntry>>;
+  reconcileBaseline: () => Promise<HealthConnectRecordIndex>;
   reconcileDates: (dates: string[]) => Promise<void>;
   deleteWeightRecords: (recordIds: string[]) => Promise<void>;
   saveState: (state: HealthConnectSyncState) => Promise<void>;
@@ -478,7 +537,6 @@ export async function bootstrapHealthConnectChangeSync(
   const page = await dependencies.fetchInitialPage();
   const baselineRecords = await dependencies.reconcileBaseline();
   const baselineState: HealthConnectSyncState = {
-    version: 1,
     changesToken: page.nextChangesToken,
     records: baselineRecords,
   };
