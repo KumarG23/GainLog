@@ -18,3 +18,5 @@ export declare function syncHealthConnect(
 ): Promise<HealthConnectSyncResult>;
 export declare function repairHealthConnect(days?: number): Promise<HealthConnectSyncResult>;
 export declare function hasHealthConnectBackgroundAccess(): Promise<boolean>;
+export declare function hasBodyWeightReadAccess(options?: { requireBackground?: boolean }): Promise<boolean>;
+export declare function syncRecentBodyWeight(days?: number): Promise<number>;

@@ -16,7 +16,12 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, FontSize, Radius, Spacing } from '../constants/theme';
 import { useHealth } from '../context/HealthContext';
-import { repairHealthConnect, syncHealthConnect } from '../utils/healthConnectSync';
+import {
+  hasBodyWeightReadAccess,
+  repairHealthConnect,
+  syncHealthConnect,
+  syncRecentBodyWeight,
+} from '../utils/healthConnectSync';
 import { describeAutoSyncError, formatSyncAge } from '../utils/healthConnectAutoSync';
 import {
   hasNutritionAutoSyncAccess,
@@ -198,6 +203,9 @@ export default function SettingsScreen() {
       await saveAutoSyncSuccess('health', Date.now()).catch(() => undefined);
       await refresh();
       const exportFailures = (await Promise.all([
+        (await hasBodyWeightReadAccess())
+          ? runExportLane('bodyWeight', syncRecentBodyWeight)
+          : Promise.resolve(null),
         (await hasNutritionAutoSyncAccess())
           ? runExportLane('nutrition', syncIncrementalNutritionToHealthConnect)
           : Promise.resolve(null),

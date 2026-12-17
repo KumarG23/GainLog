@@ -18,3 +18,13 @@ export async function repairHealthConnect(
 export async function hasHealthConnectBackgroundAccess(): Promise<boolean> {
   return false;
 }
+
+export async function hasBodyWeightReadAccess(
+  _options?: { requireBackground?: boolean },
+): Promise<boolean> {
+  return false;
+}
+
+export async function syncRecentBodyWeight(_days?: number): Promise<number> {
+  return 0;
+}

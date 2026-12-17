@@ -45,3 +45,12 @@ test('foreground Health Connect checks force freshness and auto-repair only repa
   assert.match(changeSync, /error instanceof HealthConnectRepairRequiredError/);
   assert.match(changeSync, /repair: true/);
 });
+
+test('body weight runs in its own rolling-window lane before the change-token health lane', () => {
+  const bwIdx = coordinator.indexOf("name: 'bodyWeight'");
+  const healthIdx = coordinator.indexOf("name: 'health'");
+  assert.ok(bwIdx > 0 && healthIdx > 0 && bwIdx < healthIdx);
+  assert.match(coordinator, /syncRecentBodyWeight/);
+  assert.match(coordinator, /result\.succeeded\.includes\('bodyWeight'\)/);
+  assert.match(nativeSync, /export async function syncRecentBodyWeight/);
+});

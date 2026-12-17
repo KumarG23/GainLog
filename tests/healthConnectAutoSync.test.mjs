@@ -6,6 +6,10 @@ import {
   runIndependentAutoSyncLanes,
   shouldAttemptHealthConnectAutoSync,
 } from '../utils/healthConnectAutoSync.ts';
+import {
+  BODY_WEIGHT_AUTO_IMPORT_DAYS,
+  bodyWeightAutoSyncWindow,
+} from '../utils/healthConnect.ts';
 
 test('automatic Health Connect sync targets hourly freshness for nightly reviews', () => {
   assert.equal(AUTO_SYNC_INTERVAL_MS, 60 * 60 * 1000);
@@ -208,4 +212,46 @@ test('each automatic sync lane uses its own freshness timestamp', async () => {
 
   assert.deepEqual(ran, ['nutrition']);
   assert.deepEqual(result.succeeded, ['nutrition']);
+});
+
+test('a dedicated bodyWeight lane succeeds even when the legacy health change-token lane fails', async () => {
+  const ran = [];
+  const saved = [];
+  const result = await runIndependentAutoSyncLanes({
+    nowMs: 10_000,
+    force: false,
+    lanes: [
+      {
+        name: 'bodyWeight',
+        lastSuccessMs: null,
+        run: async () => { ran.push('bodyWeight'); },
+      },
+      {
+        name: 'health',
+        lastSuccessMs: null,
+        run: async () => {
+          ran.push('health');
+          throw new Error('Health Connect full repair is required before cursor advancement.');
+        },
+      },
+    ],
+    saveSuccess: async (name, value) => { saved.push([name, value]); },
+  });
+
+  assert.deepEqual(ran, ['bodyWeight', 'health']);
+  assert.deepEqual(saved, [['bodyWeight', 10_000]]);
+  assert.deepEqual(result.succeeded, ['bodyWeight']);
+  assert.deepEqual(result.failed, ['health']);
+});
+
+test('bodyWeightAutoSyncWindow covers 7 local calendar days with an exclusive reconcile end', () => {
+  assert.equal(BODY_WEIGHT_AUTO_IMPORT_DAYS, 7);
+  const window = bodyWeightAutoSyncWindow(new Date('2026-12-17T09:45:00-05:00'));
+  assert.equal(window.startTime, new Date('2026-12-11T00:00:00').toISOString());
+  assert.equal(window.reconcileStartTime, window.startTime);
+  assert.equal(window.reconcileEndTime, new Date('2026-12-18T00:00:00').toISOString());
+  assert.equal(
+    Date.parse(window.reconcileEndTime) - Date.parse(window.endTime),
+    1,
+  );
 });

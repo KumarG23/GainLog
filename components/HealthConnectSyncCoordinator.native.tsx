@@ -15,8 +15,10 @@ import {
   syncIncrementalNutritionToHealthConnect,
 } from '../utils/healthConnectNutritionAutoSync';
 import {
+  hasBodyWeightReadAccess,
   hasHealthConnectBackgroundAccess,
   syncHealthConnect,
+  syncRecentBodyWeight,
 } from '../utils/healthConnectSync';
 import {
   readAutoSyncLastSuccess,
@@ -50,13 +52,18 @@ async function performAutoSyncUnsafe({
     return { attempted: [], succeeded: [], failed: [] };
   }
 
-  const [hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+    hasBodyWeightReadAccess({ requireBackground: !requestPermissions }),
     requestPermissions ? Promise.resolve(true) : hasHealthConnectBackgroundAccess(),
     hasNutritionAutoSyncAccess(),
     hasWorkoutAutoSyncAccess(),
     hasBloodPressureReadAccess(),
   ]);
   const laneRunners: { name: AutoSyncLaneName; run: () => Promise<void> }[] = [
+    ...(hasBodyWeightAccess ? [{
+      name: 'bodyWeight' as const,
+      run: async () => { await syncRecentBodyWeight(); },
+    }] : []),
     ...(hasHealthAccess ? [{
       name: 'health' as const,
       run: async () => {
@@ -118,13 +125,14 @@ async function registerBackgroundSyncIfAllowed() {
   if (Platform.OS !== 'android') return;
   if (!await TaskManager.isAvailableAsync()) return;
   if (await BackgroundTask.getStatusAsync() !== BackgroundTask.BackgroundTaskStatus.Available) return;
-  const [hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+    hasBodyWeightReadAccess({ requireBackground: true }),
     hasHealthConnectBackgroundAccess(),
     hasNutritionAutoSyncAccess(),
     hasWorkoutAutoSyncAccess(),
     hasBloodPressureReadAccess(),
   ]);
-  if (!hasHealthAccess && !hasNutritionAccess && !hasWorkoutAccess && !hasBpAccess) return;
+  if (!hasBodyWeightAccess && !hasHealthAccess && !hasNutritionAccess && !hasWorkoutAccess && !hasBpAccess) return;
   await BackgroundTask.registerTaskAsync(TASK_NAME, {
     minimumInterval: BACKGROUND_INTERVAL_MINUTES,
   });
@@ -146,7 +154,7 @@ export function HealthConnectSyncCoordinator() {
     if (!isRetry) retryAttempt.current = 0;
     try {
       const result = await performAutoSync({ requestPermissions: !isRetry, force: true });
-      if (result.succeeded.includes('health')) await refresh();
+      if (result.succeeded.includes('health') || result.succeeded.includes('bodyWeight')) await refresh();
       if (result.failed.length > 0) {
         console.warn('Automatic Health Connect sync lanes failed', result.errors ?? result.failed);
         // Usually Tailscale is still reconnecting after the phone wakes. Retry a few

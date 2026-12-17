@@ -10,6 +10,8 @@ import {
 } from 'react-native-health-connect';
 import { API_URL } from '../constants/api';
 import {
+  BODY_WEIGHT_AUTO_IMPORT_DAYS,
+  bodyWeightAutoSyncWindow,
   buildHealthConnectDailyPayload,
   buildHealthConnectWeightPayload,
   collectPaginatedRecords,
@@ -210,6 +212,79 @@ export async function hasHealthConnectBackgroundAccess(): Promise<boolean> {
     permission.accessType === backgroundPermission.accessType
     && permission.recordType === backgroundPermission.recordType
   ));
+}
+
+export async function hasBodyWeightReadAccess(
+  options: { requireBackground?: boolean } = {},
+): Promise<boolean> {
+  if (!await initialize()) return false;
+  const granted = await getGrantedPermissions();
+  const hasWeight = granted.some(permission => (
+    permission.accessType === 'read' && permission.recordType === 'Weight'
+  ));
+  if (!hasWeight) return false;
+  if (!options.requireBackground) return true;
+  return granted.some(permission => (
+    permission.accessType === backgroundPermission.accessType
+    && permission.recordType === backgroundPermission.recordType
+  ));
+}
+
+/**
+ * Independent rolling-window weight import: never touches the change-sync
+ * cursor or Fitbit interval index, so tombstones/expired tokens in other
+ * Health Connect record types cannot stall weigh-in syncs.
+ */
+export async function syncRecentBodyWeight(
+  days = BODY_WEIGHT_AUTO_IMPORT_DAYS,
+): Promise<number> {
+  const initialized = await atHealthConnectStage('initialization', initialize);
+  if (!initialized) throw new Error('Health Connect is unavailable on this device.');
+  const window = bodyWeightAutoSyncWindow(new Date(), days);
+  const timeRangeFilter = {
+    operator: 'between' as const,
+    startTime: window.startTime,
+    endTime: window.endTime,
+  };
+  const optionalRecords = (recordType: any) => records(recordType, timeRangeFilter).catch(() => []);
+  const [weights, bodyFat, leanMass, heights] = await Promise.all([
+    records('Weight', timeRangeFilter),
+    optionalRecords('BodyFat'),
+    optionalRecords('LeanBodyMass'),
+    optionalRecords('Height'),
+  ]);
+  const observedRenphoWeights = preferredDataOriginRecords(weights, RENPHO_DATA_ORIGIN);
+  const weightReconciliation = prepareHealthConnectWeightReconciliation(
+    observedRenphoWeights,
+    window.reconcileStartTime,
+    window.reconcileEndTime,
+  );
+  const renphoWeights = weightReconciliation.records;
+  for (const weight of renphoWeights) {
+    const weightOrigin = weight.metadata?.dataOrigin;
+    const matchingBodyFat = weightOrigin
+      ? bodyFat.filter(item => item.metadata?.dataOrigin === weightOrigin)
+      : bodyFat;
+    const matchingLeanMass = weightOrigin
+      ? leanMass.filter(item => item.metadata?.dataOrigin === weightOrigin)
+      : leanMass;
+    const fat = nearestRecordWithin(matchingBodyFat, weight.time, 15);
+    const lean = nearestRecordWithin(matchingLeanMass, weight.time, 15);
+    const height = nearestRecordWithin(heights, weight.time, 24 * 60);
+    await post('/body-weight/import', buildHealthConnectWeightPayload({
+      id: weight.metadata.id,
+      time: weight.time,
+      weightKg: weight.weight.inKilograms,
+      bodyFatPercent: fat?.percentage,
+      leanMassKg: lean?.mass?.inKilograms,
+      heightMeters: height?.height?.inMeters,
+    }));
+  }
+  await post(
+    '/health-connect/body-weight/reconcile',
+    weightReconciliation.payload,
+  );
+  return renphoWeights.length;
 }
 
 async function syncDate(day: string): Promise<{

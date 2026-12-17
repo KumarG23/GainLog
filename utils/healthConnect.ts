@@ -279,3 +279,28 @@ export function healthConnectInitialBootstrapRequiresRepair(
   return healthConnectRepairDateKeys(now, state, recentDays)
     .some(date => !recentDates.has(date));
 }
+
+/** Rolling window for the independent body-weight auto-sync lane (no change token). */
+export const BODY_WEIGHT_AUTO_IMPORT_DAYS = 7;
+
+export function bodyWeightAutoSyncWindow(
+  now = new Date(),
+  days = BODY_WEIGHT_AUTO_IMPORT_DAYS,
+): {
+  startTime: string;
+  endTime: string;
+  reconcileStartTime: string;
+  reconcileEndTime: string;
+} {
+  const keys = recentLocalDateKeys(now, Math.max(1, Math.trunc(days)));
+  const start = new Date(`${keys[0]}T00:00:00`);
+  const reconcileEnd = new Date(`${keys[keys.length - 1]}T00:00:00`);
+  reconcileEnd.setDate(reconcileEnd.getDate() + 1);
+  const end = new Date(reconcileEnd.getTime() - 1);
+  return {
+    startTime: start.toISOString(),
+    endTime: end.toISOString(),
+    reconcileStartTime: start.toISOString(),
+    reconcileEndTime: reconcileEnd.toISOString(),
+  };
+}
