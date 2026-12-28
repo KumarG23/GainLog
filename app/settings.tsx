@@ -39,6 +39,7 @@ import {
   setWorkoutExportEnabled,
   syncWorkoutsToHealthConnect,
 } from '../utils/healthConnectWorkoutExport';
+import { hasCardioHeartRateReadAccess, syncRecentCardioHeartRate } from '../utils/cardioHeartRate';
 import { hasBloodPressureReadAccess, syncRecentBloodPressure } from '../utils/longevityHealthConnect';
 import { formatSyncTimestamp } from '../utils/settingsDisplay';
 import { DEFAULT_ZONE2_BAND, readZone2Band, saveZone2Band } from '../utils/zone2Settings';
@@ -214,6 +215,9 @@ export default function SettingsScreen() {
           : Promise.resolve(null),
         (await hasBloodPressureReadAccess())
           ? runExportLane('bloodPressure', syncRecentBloodPressure)
+          : Promise.resolve(null),
+        (await hasCardioHeartRateReadAccess())
+          ? runExportLane('cardioHeartRate', syncRecentCardioHeartRate)
           : Promise.resolve(null),
       ])).filter((message): message is string => message != null);
       Alert.alert(

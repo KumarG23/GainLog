@@ -26,6 +26,7 @@ import {
   saveAutoSyncSuccess,
   type AutoSyncLaneName,
 } from '../utils/healthConnectSyncStatus';
+import { hasCardioHeartRateReadAccess, syncRecentCardioHeartRate } from '../utils/cardioHeartRate';
 import { hasBloodPressureReadAccess, syncRecentBloodPressure } from '../utils/longevityHealthConnect';
 import {
   hasWorkoutWriteAccess,
@@ -52,12 +53,13 @@ async function performAutoSyncUnsafe({
     return { attempted: [], succeeded: [], failed: [] };
   }
 
-  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess, hasCardioHrAccess] = await Promise.all([
     hasBodyWeightReadAccess({ requireBackground: !requestPermissions }),
     requestPermissions ? Promise.resolve(true) : hasHealthConnectBackgroundAccess(),
     hasNutritionAutoSyncAccess(),
     hasWorkoutAutoSyncAccess(),
     hasBloodPressureReadAccess(),
+    hasCardioHeartRateReadAccess({ requireBackground: !requestPermissions }),
   ]);
   const laneRunners: { name: AutoSyncLaneName; run: () => Promise<void> }[] = [
     ...(hasBodyWeightAccess ? [{
@@ -86,6 +88,10 @@ async function performAutoSyncUnsafe({
     ...(hasBpAccess ? [{
       name: 'bloodPressure' as const,
       run: async () => { await syncRecentBloodPressure(); },
+    }] : []),
+    ...(hasCardioHrAccess ? [{
+      name: 'cardioHeartRate' as const,
+      run: async () => { await syncRecentCardioHeartRate(); },
     }] : []),
   ];
   const lastSuccessValues = await Promise.all(
@@ -125,14 +131,15 @@ async function registerBackgroundSyncIfAllowed() {
   if (Platform.OS !== 'android') return;
   if (!await TaskManager.isAvailableAsync()) return;
   if (await BackgroundTask.getStatusAsync() !== BackgroundTask.BackgroundTaskStatus.Available) return;
-  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess] = await Promise.all([
+  const [hasBodyWeightAccess, hasHealthAccess, hasNutritionAccess, hasWorkoutAccess, hasBpAccess, hasCardioHrAccess] = await Promise.all([
     hasBodyWeightReadAccess({ requireBackground: true }),
     hasHealthConnectBackgroundAccess(),
     hasNutritionAutoSyncAccess(),
     hasWorkoutAutoSyncAccess(),
     hasBloodPressureReadAccess(),
+    hasCardioHeartRateReadAccess({ requireBackground: true }),
   ]);
-  if (!hasBodyWeightAccess && !hasHealthAccess && !hasNutritionAccess && !hasWorkoutAccess && !hasBpAccess) return;
+  if (!hasBodyWeightAccess && !hasHealthAccess && !hasNutritionAccess && !hasWorkoutAccess && !hasBpAccess && !hasCardioHrAccess) return;
   await BackgroundTask.registerTaskAsync(TASK_NAME, {
     minimumInterval: BACKGROUND_INTERVAL_MINUTES,
   });

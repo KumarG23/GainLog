@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { parseAutoSyncFailure, type AutoSyncFailure } from './healthConnectAutoSync';
 
-export type AutoSyncLaneName = 'bodyWeight' | 'health' | 'nutrition' | 'workouts' | 'bloodPressure';
+export type AutoSyncLaneName = 'bodyWeight' | 'health' | 'nutrition' | 'workouts' | 'bloodPressure' | 'cardioHeartRate';
 
 export const AUTO_SYNC_LANE_LABELS: Record<AutoSyncLaneName, string> = {
   bodyWeight: 'Body weight import',
@@ -9,6 +9,7 @@ export const AUTO_SYNC_LANE_LABELS: Record<AutoSyncLaneName, string> = {
   nutrition: 'Meals to Health Connect',
   workouts: 'Workouts to Health Connect',
   bloodPressure: 'Blood pressure import',
+  cardioHeartRate: 'Cardio HR / Zone-2 backfill',
 };
 
 // Success keys predate this module; keep them so existing throttling state survives updates.
@@ -18,6 +19,7 @@ export const AUTO_SYNC_SUCCESS_KEYS: Record<AutoSyncLaneName, string> = {
   nutrition: 'gainlog.healthConnect.lastSuccessfulNutritionAutoSync',
   workouts: 'gainlog.healthConnect.lastSuccessfulWorkoutAutoSync',
   bloodPressure: 'gainlog.healthConnect.lastSuccessfulBloodPressureAutoSync',
+  cardioHeartRate: 'gainlog.healthConnect.lastSuccessfulCardioHeartRateAutoSync',
 };
 
 const FAILURE_KEY_PREFIX = 'gainlog.healthConnect.lastAutoSyncFailure.';
